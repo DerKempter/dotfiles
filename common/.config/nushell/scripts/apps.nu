@@ -1,5 +1,5 @@
 # apps.nu
-# Automated application release installer and updater for GitHub releases.
+# Automated application release installer and updater for GitHub releases and local archives.
 # Supports shared catalog recipes and device-specific activation configs.
 
 use misc.nu [has-binary nu-fail]
@@ -144,6 +144,7 @@ enabled = [
 ]
 
 # (Optional) Custom machine-specific applications not in the shared catalog.
+# Omit `repo` and `asset` for local-only apps installed via `update-app <app> --from <path>`.
 # Example:
 # [custom.my-tool]
 # repo = "owner/repo"
@@ -153,6 +154,7 @@ enabled = [
 # strategy = "deb"              # "cargo_desktop" | "bundle_desktop" | "installer_script" | "binary" | "deb"
 # binary = "my-tool"            # optional, binary name inside archive (defaults to app key)
 # bin_name = "my-tool-custom"   # optional, symlink/desktop/icon name to avoid PATH collisions
+# install_dir = "/opt/my-tool"  # optional, target folder for bundle_desktop (defaults to ~/.local/opt/<app>)
 # package = "my-tool-bin"       # optional package name for deb strategy
 # description = "Internal CLI tool"
 '
@@ -254,6 +256,19 @@ def get-bundle-dir [app_name: string, config: record] {
     } else {
         "~/.local/opt" | path expand | path join $app_name
     }
+}
+
+# Checks if the target path (or its nearest existing ancestor) is writable by the current user
+def is-path-writable [target: path] {
+    mut probe = $target
+    while not ($probe | path exists) {
+        let parent = ($probe | path dirname)
+        if $parent == $probe {
+            return false
+        }
+        $probe = $parent
+    }
+    (^test -w $probe | complete).exit_code == 0
 }
 
 # Checks whether the application binary/bundle is physically present on disk
@@ -473,7 +488,7 @@ def install-bundle-desktop [app_name: string, config: record, temp_dir: path] {
     let app_dir = ("~/.local/share/applications" | path expand)
     let icon_dir = ("~/.local/share/icons/hicolor/scalable/apps" | path expand)
 
-    mkdir $bin_dir $app_dir $icon_dir ($target_dir | path dirname)
+    mkdir $bin_dir $app_dir $icon_dir
 
     let binary_src = ($base_dir | path join $binary)
     if not ($binary_src | path exists) {
@@ -481,14 +496,35 @@ def install-bundle-desktop [app_name: string, config: record, temp_dir: path] {
         return false
     }
 
-    print $"(ansi green)Installing application bundle to ($target_dir)...(ansi reset)"
-    rm -rf $target_dir
-    mkdir $target_dir
-    let items = (ls $base_dir | get name)
-    cp -r ...$items $target_dir
-
+    let items = (ls -a $base_dir | get name)
     let target_binary = ($target_dir | path join $binary)
-    chmod +x $target_binary
+    let writable = (is-path-writable $target_dir)
+
+    print $"(ansi green)Installing application bundle to ($target_dir)...(ansi reset)"
+    if $writable {
+        if ($target_dir | path exists) {
+            # Clear contents instead of unlinking target_dir so user-owned dirs under /opt stay intact
+            ls -a $target_dir | get name | each { |p| rm -rf $p } | ignore
+        } else {
+            mkdir $target_dir
+        }
+        ^cp -a ...$items $target_dir
+        chmod +x $target_binary
+    } else {
+        print $"(ansi yellow)Elevated permissions required for ($target_dir) [sudo required]...(ansi reset)"
+        ^sudo rm -rf $target_dir
+        ^sudo mkdir -p $target_dir
+        ^sudo cp -a ...$items $target_dir
+        ^sudo chmod +x $target_binary
+    }
+
+    # Electron bundles require root:root 4755 on chrome-sandbox when userns is restricted by AppArmor
+    let sandbox_bin = ($target_dir | path join "chrome-sandbox")
+    if ($sandbox_bin | path exists) {
+        print $"(ansi green)Configuring SUID permissions on chrome-sandbox [sudo required]...(ansi reset)"
+        ^sudo chown root:root $sandbox_bin
+        ^sudo chmod 4755 $sandbox_bin
+    }
 
     print $"(ansi green)Symlinking binary to ($bin_dir)/($bin_name)...(ansi reset)"
     ln -sf $target_binary ($bin_dir | path join $bin_name)
@@ -627,6 +663,37 @@ def install-deb [app_name: string, config: record, deb_path: path] {
     }
 }
 
+# Extracts non-deb archives into temp_dir and executes the configured installation strategy
+def run-install-strategy [app_name: string, config: record, archive_path: path, temp_dir: path] {
+    let is_deb = ($config.strategy == "deb" or $config.strategy == "apt")
+    if not $is_deb {
+        print $"(ansi green)Extracting archive...(ansi reset)"
+        let extract_success = try {
+            unpack-archive $archive_path $temp_dir
+            true
+        } catch {
+            nu-fail $"Failed to extract archive '($archive_path)'." -c "EXTRACT_FAILED"
+            false
+        }
+
+        if not $extract_success {
+            return false
+        }
+    }
+
+    match $config.strategy {
+        "cargo_desktop" => { install-cargo-desktop $app_name $config $temp_dir },
+        "bundle_desktop" | "flutter_desktop" => { install-bundle-desktop $app_name $config $temp_dir },
+        "installer_script" => { install-installer-script $app_name $config $temp_dir },
+        "binary" => { install-binary $app_name $config $temp_dir },
+        "deb" | "apt" => { install-deb $app_name $config $archive_path },
+        _ => {
+            nu-fail $"Unknown installation strategy: '($config.strategy)'." -c "UNKNOWN_STRATEGY"
+            false
+        }
+    }
+}
+
 # -----------------------------------------------------------------------------------------
 # Updater Pipeline
 # -----------------------------------------------------------------------------------------
@@ -636,7 +703,9 @@ def update-single-app [
     app_name: string,
     pre_release: bool = false,
     dry_run: bool = false,
-    force: bool = false
+    force: bool = false,
+    in_batch: bool = false,
+    from_file?: path
 ] {
     let registry = (resolve-registry)
     if not ($app_name in $registry) {
@@ -645,8 +714,51 @@ def update-single-app [
     }
 
     let config = ($registry | get $app_name)
-    let repo = $config.repo
-    let asset_pattern = $config.asset
+
+    if ($from_file | is-not-empty) {
+        let source_file = ($from_file | path expand)
+        if not ($source_file | path exists) or (($source_file | path type) != "file") {
+            nu-fail $"Local package file not found: '($source_file)'." -c "FILE_NOT_FOUND"
+            return false
+        }
+
+        if $dry_run {
+            print $"(ansi yellow)[dry-run] Would install ($app_name) from: ($source_file)(ansi reset)"
+            print $"(ansi yellow)[dry-run] Strategy: ($config.strategy)(ansi reset)"
+            print $"(ansi yellow)[dry-run] Would delete local file after successful install: ($source_file)(ansi reset)"
+            return true
+        }
+
+        let temp_dir = (mktemp -d -t $"($app_name)-upgrade.XXXXXX")
+        let install_ok = (run-install-strategy $app_name $config $source_file $temp_dir)
+        print $"(ansi green)Cleaning up temporary files...(ansi reset)"
+        rm -rf $temp_dir
+
+        if $install_ok {
+            rm -f $source_file
+            print $"(ansi green)Removed source archive: ($source_file)(ansi reset)"
+            print $"(ansi green)🎉 ($app_name) installation from local archive completed successfully!(ansi reset)"
+            return true
+        } else {
+            return false
+        }
+    }
+
+    let repo = ($config.repo? | default "")
+    if ($repo | is-empty) {
+        if $in_batch {
+            print $"(ansi dark_gray)Skipping ($app_name): local-only recipe \(use 'update-app ($app_name) --from <path>'\).(ansi reset)"
+            return true
+        }
+        nu-fail $"Application '($app_name)' has no 'repo' configured. Supply a local archive with 'update-app ($app_name) --from <path>'." -c "MISSING_REPO"
+        return false
+    }
+
+    let asset_pattern = ($config.asset? | default "")
+    if ($asset_pattern | is-empty) {
+        nu-fail $"Application '($app_name)' has no 'asset' pattern configured." -c "MISSING_ASSET"
+        return false
+    }
 
     print $"(ansi yellow)Fetching ($app_name) release metadata from GitHub \(($repo)\)...(ansi reset)"
     let release = (fetch-release $repo $pre_release $config.tag?)
@@ -724,34 +836,7 @@ def update-single-app [
         return false
     }
 
-    let is_deb = ($config.strategy == "deb" or $config.strategy == "apt")
-    if not $is_deb {
-        print $"(ansi green)Extracting archive...(ansi reset)"
-        let extract_success = try {
-            unpack-archive $archive_path $temp_dir
-            true
-        } catch {
-            rm -rf $temp_dir
-            nu-fail $"Failed to extract archive '($archive_path)'." -c "EXTRACT_FAILED"
-            false
-        }
-
-        if not $extract_success {
-            return false
-        }
-    }
-
-    let install_ok = match $config.strategy {
-        "cargo_desktop" => { install-cargo-desktop $app_name $config $temp_dir },
-        "bundle_desktop" | "flutter_desktop" => { install-bundle-desktop $app_name $config $temp_dir },
-        "installer_script" => { install-installer-script $app_name $config $temp_dir },
-        "binary" => { install-binary $app_name $config $temp_dir },
-        "deb" | "apt" => { install-deb $app_name $config $archive_path },
-        _ => {
-            nu-fail $"Unknown installation strategy: '($config.strategy)'." -c "UNKNOWN_STRATEGY"
-            false
-        }
-    }
+    let install_ok = (run-install-strategy $app_name $config $archive_path $temp_dir)
 
     print $"(ansi green)Cleaning up temporary files...(ansi reset)"
     rm -rf $temp_dir
@@ -769,7 +854,7 @@ def update-single-app [
 # User Commands & Aliases
 # -----------------------------------------------------------------------------------------
 
-# Update an installed application or all configured applications from GitHub releases
+# Update an installed application or all configured applications from GitHub releases or a local archive
 export def update-app [
     app?: string@"nu-complete apps" # Specific app to update (tab-completes from registry)
     --all (-a)                      # Update all applications enabled for this machine
@@ -778,10 +863,22 @@ export def update-app [
     --list (-l)                     # List all configured applications and device status
     --init                          # Initialize a local apps.toml template for this device
     --force (-f)                    # Force re-installation even if already up to date (or overwrite on --init)
+    --from (-F): path               # Install from a local archive/.deb and delete it on success
 ] {
     if $init {
         init-device-config $force
         return
+    }
+
+    if ($from | is-not-empty) {
+        if $all {
+            nu-fail "Cannot combine --from with --all." -c "INVALID_ARGS"
+            return
+        }
+        if ($app | is-empty) {
+            nu-fail "Specify an application name when using --from (e.g. 'update-app antigravity --from ~/Downloads/Antigravity.tar.gz')." -c "INVALID_ARGS"
+            return
+        }
     }
 
     if $list or (($app | is-empty) and not $all) {
@@ -792,7 +889,8 @@ export def update-app [
             | transpose app cfg
             | insert status { |row| if $row.app in $active { "enabled" } else { "available" } }
             | insert installed { |row| get-installed-version $row.app $row.cfg | default "-" }
-            | select app status installed cfg.repo cfg.strategy cfg.description?
+            | insert repo { |row| $row.cfg.repo? | default "local" }
+            | select app status installed repo cfg.strategy cfg.description?
             | rename app status installed repo strategy description
         )
     }
@@ -810,7 +908,7 @@ export def update-app [
             print $"(ansi white_bold)Updating ($a)...(ansi reset)"
             print $"(ansi white_bold)========================================(ansi reset)"
             let ok = try {
-                update-single-app $a $pre_release $dry_run $force
+                update-single-app $a $pre_release $dry_run $force true
             } catch { |err|
                 print -e $"(ansi red)Error updating ($a): ($err.msg)(ansi reset)"
                 false
@@ -824,7 +922,11 @@ export def update-app [
         return $results
     }
 
-    update-single-app $app $pre_release $dry_run $force
+    if ($from | is-not-empty) {
+        update-single-app $app $pre_release $dry_run $force false $from
+    } else {
+        update-single-app $app $pre_release $dry_run $force false
+    }
 }
 
 # Backward-compatibility alias wrappers
